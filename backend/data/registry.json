@@ -1,0 +1,28 @@
+{
+  "version": "1.0",
+  "timestamp": "2026-06-09T02:05:04+00:00",
+  "enabled_skills": [
+    "agent-architect",
+    "tool-designer",
+    "frontend-reviewer",
+    "learning-coach"
+  ],
+  "enabled_tools": [
+    "calculator",
+    "text_stats",
+    "current_time"
+  ],
+  "skill_sources": [
+    {
+      "name": "skillshub",
+      "url": "https://api.skillshub.dev/skills.json",
+      "enabled": true,
+      "description": "官方 Skills Hub"
+    }
+  ],
+  "custom_tool_paths": [
+    "tools/calculator.py",
+    "tools/current_time.py",
+    "tools/text_stats.py"
+  ]
+}

@@ -10,42 +10,80 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.prebuilt import create_react_agent
 
 from app.schemas import ToolEvent
+from app.skills import format_skill_context, resolve_enabled_skills
 from app.settings import get_settings
 from app.tools import TOOLS, calculator, current_time, text_stats
 
 
 SYSTEM_PROMPT = """你是一个学习型 AI Agent 聊天应用里的助手。
 你需要用中文回答用户问题。遇到计算、时间、文本统计等任务时，优先调用工具。
+如果用户启用了 Skills，要把这些 Skill 当作本轮回答的工作方式。
 回答要清晰、简洁，并在必要时说明你调用了什么工具。"""
 
 
 class AgentService:
     def __init__(self) -> None:
-        settings = get_settings()
         self._demo_memory: Dict[str, float] = {}
         self._agent = None
-        if not settings.openai_api_key:
+        self._init_agent()
+
+    def _init_agent(self, runtime_settings: Optional[Dict] = None) -> None:
+        """初始化或重新初始化 agent"""
+        if runtime_settings:
+            # 使用运行时配置
+            api_key = runtime_settings.get("api_key", "")
+            api_base = runtime_settings.get("api_base", "")
+            model = runtime_settings.get("model", "gpt-4")
+        else:
+            # 使用环境变量配置
+            settings = get_settings()
+            api_key = settings.openai_api_key or ""
+            api_base = settings.openai_api_base or ""
+            model = settings.openai_model
+
+        if not api_key:
+            self._agent = None
             return
 
-        model = ChatOpenAI(
-            model=settings.openai_model,
-            api_key=settings.openai_api_key,
-            temperature=0.2,
-        )
+        model_kwargs = {
+            "model": model or "gpt-4",
+            "api_key": api_key,
+            "temperature": 0.2,
+        }
+        
+        if api_base:
+            # 清理 base_url
+            api_base = api_base.strip().strip("`'\"")
+            if not api_base.endswith("/v1"):
+                api_base = f"{api_base.rstrip('/')}/v1"
+            model_kwargs["base_url"] = api_base
+
+        model_instance = ChatOpenAI(**model_kwargs)
         self._agent = create_react_agent(
-            model=model,
+            model=model_instance,
             tools=TOOLS,
             prompt=SYSTEM_PROMPT,
             checkpointer=InMemorySaver(),
         )
 
-    async def chat(self, session_id: str, message: str) -> Tuple[str, List[ToolEvent]]:
+    async def chat(
+        self,
+        session_id: str,
+        message: str,
+        enabled_skill_ids: Optional[List[str]] = None,
+        runtime_settings: Optional[Dict] = None,
+    ) -> Tuple[str, List[ToolEvent]]:
+        # 如果有运行时配置，使用它来初始化 agent
+        if runtime_settings:
+            self._init_agent(runtime_settings)
+        
         if self._agent is None:
-            return self._demo_chat(session_id, message)
+            return self._demo_chat(session_id, message, enabled_skill_ids)
 
         config = {"configurable": {"thread_id": session_id}}
+        prompt_message = _message_with_skill_context(message, enabled_skill_ids)
         result = await self._agent.ainvoke(
-            {"messages": [{"role": "user", "content": message}]},
+            {"messages": [{"role": "user", "content": prompt_message}]},
             config=config,
         )
         messages = result["messages"]
@@ -53,12 +91,19 @@ class AgentService:
         tool_events = _extract_latest_tool_events(messages)
         return answer, tool_events
 
-    def _demo_chat(self, session_id: str, message: str) -> Tuple[str, List[ToolEvent]]:
+    def _demo_chat(
+        self,
+        session_id: str,
+        message: str,
+        enabled_skill_ids: Optional[List[str]] = None,
+    ) -> Tuple[str, List[ToolEvent]]:
+        skill_prefix = _demo_skill_prefix(enabled_skill_ids)
         time_zone = _extract_timezone(message)
         if "几点" in message or "时间" in message:
             output = current_time.invoke({"timezone": time_zone})
             return (
-                "当前是本地演示模式，因为还没有配置 OPENAI_API_KEY。我调用了 current_time 工具，结果是："
+                skill_prefix
+                + "当前是本地演示模式，因为还没有配置 OPENAI_API_KEY。我调用了 current_time 工具，结果是："
                 + str(output),
                 [ToolEvent(name="current_time", input={"timezone": time_zone}, output=output)],
             )
@@ -70,7 +115,8 @@ class AgentService:
             if last_number is not None:
                 self._demo_memory[session_id] = last_number
             return (
-                "当前是本地演示模式，因为还没有配置 OPENAI_API_KEY。我调用了 calculator 工具，结果是："
+                skill_prefix
+                + "当前是本地演示模式，因为还没有配置 OPENAI_API_KEY。我调用了 calculator 工具，结果是："
                 + str(output),
                 [ToolEvent(name="calculator", input={"expression": expression}, output=output)],
             )
@@ -78,13 +124,17 @@ class AgentService:
         if "统计" in message:
             output = text_stats.invoke({"text": message})
             return (
-                "当前是本地演示模式，因为还没有配置 OPENAI_API_KEY。我调用了 text_stats 工具，结果如下。",
+                skill_prefix
+                + "当前是本地演示模式，因为还没有配置 OPENAI_API_KEY。我调用了 text_stats 工具，结果如下。",
                 [ToolEvent(name="text_stats", input={"text": message}, output=output)],
             )
 
         return (
+            skill_prefix
+            + (
             "后端已经跑起来了。现在没有配置 OPENAI_API_KEY，所以这里只能演示本地工具调用；"
-            "配置 key 后会切换成真正的 LangChain/LangGraph Agent。",
+            "配置 key 后会切换成真正的 LangChain/LangGraph Agent。"
+            ),
             [],
         )
 
@@ -123,6 +173,21 @@ def _parse_number(value: str) -> Optional[float]:
         return float(value)
     except ValueError:
         return None
+
+
+def _message_with_skill_context(message: str, enabled_skill_ids: Optional[List[str]]) -> str:
+    skill_context = format_skill_context(enabled_skill_ids)
+    if not skill_context:
+        return message
+    return f"{skill_context}\n\n用户原始消息：\n{message}"
+
+
+def _demo_skill_prefix(enabled_skill_ids: Optional[List[str]]) -> str:
+    enabled_skills = resolve_enabled_skills(enabled_skill_ids)
+    if not enabled_skills:
+        return ""
+    skill_names = "、".join(skill.name for skill in enabled_skills)
+    return f"已启用 Skills：{skill_names}。\n"
 
 
 def _extract_answer(messages: List[object]) -> str:

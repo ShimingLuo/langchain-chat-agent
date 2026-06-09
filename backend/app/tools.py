@@ -3,10 +3,28 @@ from __future__ import annotations
 import ast
 import operator
 from datetime import datetime
-from typing import Dict
+from pathlib import Path
+from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
 
 from langchain_core.tools import tool
+
+from app.schemas import ToolInfo
+
+
+# Lazy-imported registry - avoid circular imports
+_registry = None
+
+
+def _get_registry():
+    """Get or create registry instance."""
+    global _registry
+    if _registry is None:
+        from app.registry import Registry
+        data_dir = Path(__file__).resolve().parents[1] / "data"
+        registry_file = data_dir / "registry.json"
+        _registry = Registry(registry_file)
+    return _registry
 
 
 _ALLOWED_OPERATORS = {
@@ -64,4 +82,74 @@ def text_stats(text: str) -> Dict[str, int]:
     }
 
 
+# Built-in tools registry
+BUILT_IN_TOOLS = {
+    "calculator": calculator,
+    "current_time": current_time,
+    "text_stats": text_stats,
+}
+
+# All available tools
 TOOLS = [calculator, current_time, text_stats]
+
+
+def list_tool_info(enabled_only: bool = False) -> List[ToolInfo]:
+    """List available tools.
+    
+    Args:
+        enabled_only: If True, only list tools that are enabled in registry
+    """
+    registry = _get_registry()
+    enabled_tools = registry.get_enabled_tools() if enabled_only else None
+
+    catalog: List[ToolInfo] = []
+    for tool_item in TOOLS:
+        # Skip if filtering by enabled and tool is not in the list
+        if enabled_only and tool_item.name not in enabled_tools:
+            continue
+
+        args_schema: Dict[str, Any] = {}
+        schema_model = getattr(tool_item, "args_schema", None)
+        if schema_model is not None:
+            if hasattr(schema_model, "model_json_schema"):
+                args_schema = schema_model.model_json_schema()
+            elif hasattr(schema_model, "schema"):
+                args_schema = schema_model.schema()
+
+        catalog.append(
+            ToolInfo(
+                name=tool_item.name,
+                description=tool_item.description or "",
+                args_schema=args_schema,
+            )
+        )
+    return catalog
+
+
+def get_tool(name: str) -> Optional[Any]:
+    """Get a tool by name."""
+    return BUILT_IN_TOOLS.get(name)
+
+
+def enable_tool(name: str) -> None:
+    """Enable a tool in registry."""
+    registry = _get_registry()
+    registry.enable_tool(name)
+
+
+def disable_tool(name: str) -> None:
+    """Disable a tool in registry."""
+    registry = _get_registry()
+    registry.disable_tool(name)
+
+
+def get_enabled_tools() -> List[str]:
+    """Get list of enabled tool names."""
+    registry = _get_registry()
+    return registry.get_enabled_tools()
+
+
+def get_available_tools() -> List[str]:
+    """Get list of all available tool names."""
+    return list(BUILT_IN_TOOLS.keys())
+
