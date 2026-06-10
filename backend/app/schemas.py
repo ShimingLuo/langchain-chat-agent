@@ -5,25 +5,6 @@ from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field
 
 
-class ChatRequest(BaseModel):
-    message: str = Field(min_length=1, max_length=8000)
-    session_id: str = Field(default="default", min_length=1, max_length=128)
-    enabled_skill_ids: Optional[List[str]] = None
-
-
-class ToolEvent(BaseModel):
-    name: str
-    input: Optional[Any] = None
-    output: Optional[Any] = None
-
-
-class ChatResponse(BaseModel):
-    session_id: str
-    answer: str
-    tool_events: List[ToolEvent] = Field(default_factory=list)
-    error: Optional[str] = None
-
-
 class HealthResponse(BaseModel):
     status: str
     app: str
@@ -125,19 +106,3 @@ class SettingsUpdateRequest(BaseModel):
     api_base: Optional[str] = None
     model: Optional[str] = None
     azure_api_version: Optional[str] = None
-
-
-class ModelsRequest(BaseModel):
-    """Request to fetch models from API."""
-    
-    provider: str = "openai"
-    api_key: Optional[str] = None
-    api_base: Optional[str] = None
-    azure_api_version: Optional[str] = None
-
-
-class ModelsResponse(BaseModel):
-    """Response containing available models."""
-    
-    models: List[str] = Field(default_factory=list)
-

@@ -4,11 +4,7 @@ from fastapi import Depends, FastAPI, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.schemas import (
-    ChatRequest,
-    ChatResponse,
     HealthResponse,
-    ModelsRequest,
-    ModelsResponse,
     RegistryStatusResponse,
     RemoteSkillInfo,
     SettingsResponse,
@@ -21,7 +17,6 @@ from app.schemas import (
     SkillUpdateRequest,
     ToolInfo,
 )
-from app.services.agent import AgentService, get_agent_service
 from app.settings import get_settings
 from app.skills import (
     add_skill_source,
@@ -77,8 +72,8 @@ async def add_skill(request: SkillCreateRequest) -> SkillInfo:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
 
-@app.patch("/api/skills/{skill_id}", response_model=SkillInfo)
-async def patch_skill(skill_id: str, request: SkillUpdateRequest) -> SkillInfo:
+@app.put("/api/skills/{skill_id}", response_model=SkillInfo)
+async def update_skill_endpoint(skill_id: str, request: SkillUpdateRequest) -> SkillInfo:
     try:
         return update_skill(skill_id, request)
     except PermissionError as exc:
@@ -98,8 +93,9 @@ async def remove_skill(skill_id: str) -> dict[str, bool]:
     return {"ok": True}
 
 
-@app.get("/api/skills/remote/search", response_model=list[RemoteSkillInfo])
-async def remote_skill_search(query: str = "") -> list[RemoteSkillInfo]:
+@app.post("/api/skills/search", response_model=list[RemoteSkillInfo])
+async def search_skills(request: dict) -> list[RemoteSkillInfo]:
+    query = request.get("query", "")
     try:
         return search_remote_skills(query, settings.get_skill_index_urls())
     except ValueError as exc:
@@ -111,8 +107,8 @@ async def remote_skill_search(query: str = "") -> list[RemoteSkillInfo]:
         ) from exc
 
 
-@app.post("/api/skills/remote/import", response_model=SkillInfo, status_code=status.HTTP_201_CREATED)
-async def import_remote_skill(request: SkillImportRequest) -> SkillInfo:
+@app.post("/api/skills/import", response_model=SkillInfo, status_code=status.HTTP_201_CREATED)
+async def import_skill(request: SkillImportRequest) -> SkillInfo:
     try:
         return import_skill_from_url(request.url)
     except ValueError as exc:
@@ -214,44 +210,6 @@ async def deactivate_tool(tool_name: str) -> dict[str, str]:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
 
-@app.post("/api/chat", response_model=ChatResponse)
-async def chat(
-    request: ChatRequest,
-    agent_service: AgentService = Depends(get_agent_service),
-) -> ChatResponse:
-    # 传递运行时配置给 agent
-    runtime_settings = {
-        "provider": _settings_store["provider"],
-        "api_key": _settings_store["api_key"],
-        "api_base": _settings_store.get("api_base", ""),
-        "model": _settings_store.get("model", ""),
-    }
-    
-    try:
-        answer, tool_events = await agent_service.chat(
-            session_id=request.session_id,
-            message=request.message,
-            enabled_skill_ids=request.enabled_skill_ids,
-            runtime_settings=runtime_settings,
-        )
-        return ChatResponse(
-            session_id=request.session_id,
-            answer=answer,
-            tool_events=tool_events,
-            error=None
-        )
-    except Exception as exc:
-        # 返回错误信息而不是抛出异常
-        error_message = str(exc)
-        return ChatResponse(
-            session_id=request.session_id,
-            answer="",
-            tool_events=[],
-            error=error_message
-        )
-
-
-# 存储设置的简单方式（实际应用中应使用数据库）
 _settings_store = {
     "provider": "openai",
     "api_key": "",
@@ -292,80 +250,3 @@ async def update_settings(request: SettingsUpdateRequest) -> SettingsResponse:
         model=_settings_store.get("model"),
         azure_api_version=_settings_store.get("azure_api_version")
     )
-
-
-@app.post("/api/models", response_model=ModelsResponse)
-async def get_models(request: ModelsRequest) -> ModelsResponse:
-    """Fetch available models from the API provider."""
-    try:
-        import httpx
-        from openai import OpenAIError
-        
-        # 清理输入
-        api_key = request.api_key.strip() if request.api_key else ""
-        api_base = request.api_base.strip().strip("`'\"") if request.api_base else ""
-        
-        if not api_key:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="API Key is required"
-            )
-        
-        if not api_base:
-            # 使用 OpenAI 默认地址
-            api_base = "https://api.openai.com/v1"
-        
-        # 移除末尾的 /v1 或 / 等
-        base_url = api_base.rstrip("/")
-        if not base_url.endswith("/v1"):
-            base_url = f"{base_url}/v1"
-        
-        if request.provider == "azure":
-            # Azure 使用不同的端点格式
-            async with httpx.AsyncClient() as client:
-                headers = {"api-key": api_key}
-                response = await client.get(
-                    f"{base_url}/models",
-                    headers=headers,
-                    timeout=30.0
-                )
-                response.raise_for_status()
-                data = response.json()
-                models = [item["id"] for item in data.get("data", [])]
-        else:
-            # 标准 OpenAI 兼容格式
-            async with httpx.AsyncClient() as client:
-                headers = {"Authorization": f"Bearer {api_key}"}
-                response = await client.get(
-                    f"{base_url}/models",
-                    headers=headers,
-                    timeout=30.0
-                )
-                response.raise_for_status()
-                data = response.json()
-                models = [item["id"] for item in data.get("data", [])]
-        
-        return ModelsResponse(models=models)
-    except HTTPException:
-        raise
-    except httpx.HTTPStatusError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"API request failed: {exc.response.status_code} - {str(exc)}"
-        ) from exc
-    except httpx.RequestError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Network error: {str(exc)}"
-        ) from exc
-    except OpenAIError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"API request failed: {str(exc)}"
-        ) from exc
-    except Exception as exc:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Internal error: {str(exc)}"
-        ) from exc
-

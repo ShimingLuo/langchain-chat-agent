@@ -1,14 +1,11 @@
-import { FormEvent, useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, useRef } from "react";
 import {
   Bot,
-  BookOpen,
   Check,
   Circle,
   Download,
   Globe2,
-  Hammer,
   Loader2,
-  MessageSquare,
   Pencil,
   Plus,
   Save,
@@ -21,6 +18,9 @@ import {
   X,
   Upload
 } from "lucide-react";
+import { callAgentStream, fetchModels, type AISettings, type ChatMessage } from "./aiService";
+import { BUILTIN_TOOLS } from "./tools";
+import CodeEditor from "./components/CodeEditor";
 
 type Role = "user" | "assistant";
 
@@ -35,13 +35,6 @@ type Message = {
   role: Role;
   content: string;
   toolEvents?: ToolEvent[];
-};
-
-type ChatResponse = {
-  session_id: string;
-  answer: string;
-  tool_events: ToolEvent[];
-  error?: string;
 };
 
 type SkillInfo = {
@@ -128,38 +121,37 @@ export function App() {
   const [settingsSaveMessage, setSettingsSaveMessage] = useState<{ type: "success" | "error"; text: string } | null>(null);
   const [models, setModels] = useState<string[]>([]);
   const [isLoadingModels, setIsLoadingModels] = useState(false);
+  const [showToolEditorModal, setShowToolEditorModal] = useState(false);
+  const [editingTool, setEditingTool] = useState<ToolInfo | null>(null);
+  const [toolEditorCode, setToolEditorCode] = useState("");
+
+  async function loadMetadata() {
+    try {
+      const [skillsResponse, toolsResponse] = await Promise.all([
+        fetch(`${apiBaseUrl}/api/skills`),
+        fetch(`${apiBaseUrl}/api/tools`)
+      ]);
+      if (!skillsResponse.ok || !toolsResponse.ok) {
+        throw new Error("metadata request failed");
+      }
+      const nextSkills = (await skillsResponse.json()) as SkillInfo[];
+      const backendTools = (await toolsResponse.json()) as ToolInfo[];
+      setSkills(nextSkills);
+      setTools([...BUILTIN_TOOLS, ...backendTools]);
+      setEnabledSkillIds((prev) => {
+        const defaults = nextSkills.filter((s) => s.enabled_by_default).map((s) => s.id);
+        if (prev.length === 0) return defaults;
+        return prev.filter((id) => nextSkills.some((s) => s.id === id));
+      });
+    } catch (error) {
+      setMetadataError(error instanceof Error ? error.message : "无法加载元数据");
+      setTools(BUILTIN_TOOLS);
+    }
+  }
 
   useEffect(() => {
-    let ignore = false;
-
-    async function loadMetadata() {
-      try {
-        const [skillsResponse, toolsResponse] = await Promise.all([
-          fetch(`${apiBaseUrl}/api/skills`),
-          fetch(`${apiBaseUrl}/api/tools`)
-        ]);
-        if (!skillsResponse.ok || !toolsResponse.ok) {
-          throw new Error("metadata request failed");
-        }
-        const nextSkills = (await skillsResponse.json()) as SkillInfo[];
-        const nextTools = (await toolsResponse.json()) as ToolInfo[];
-        if (ignore) return;
-        setSkills(nextSkills);
-        setTools(nextTools);
-        setEnabledSkillIds(
-          nextSkills.filter((skill) => skill.enabled_by_default).map((skill) => skill.id)
-        );
-      } catch (error) {
-        if (!ignore) {
-          setMetadataError(error instanceof Error ? error.message : "无法加载元数据");
-        }
-      }
-    }
-
     loadMetadata();
-    return () => {
-      ignore = true;
-    };
+    loadSettings();
   }, []);
 
   const canSend = useMemo(() => input.trim().length > 0 && !isLoading, [input, isLoading]);
@@ -214,6 +206,10 @@ export function App() {
 
   async function loadSettings() {
     try {
+      // 从 localStorage 加载 API Key
+      const savedApiKey = localStorage.getItem('apiKey');
+      if (savedApiKey) setApiKey(savedApiKey);
+
       const response = await fetch(`${apiBaseUrl}/api/settings`);
       if (response.ok) {
         const data = await response.json();
@@ -221,7 +217,6 @@ export function App() {
         if (data.api_base) setLocalApiBase(data.api_base);
         if (data.model) setLocalModel(data.model);
         if (data.azure_api_version) setAzureApiVersion(data.azure_api_version);
-        // API Key 不回显
       }
     } catch (error) {
       console.warn("Failed to load settings:", error);
@@ -231,20 +226,15 @@ export function App() {
   async function loadModels() {
     setIsLoadingModels(true);
     try {
-      const response = await fetch(`${apiBaseUrl}/api/models`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          provider: apiProvider,
-          api_key: apiKey,
-          api_base: localApiBase || undefined,
-          azure_api_version: azureApiVersion
-        })
-      });
-      if (response.ok) {
-        const data = await response.json();
-        setModels(data.models || []);
-      }
+      const settings: AISettings = {
+        provider: apiProvider,
+        apiKey,
+        apiBase: localApiBase,
+        model: localModel,
+        azureApiVersion: azureApiVersion,
+      };
+      const modelList = await fetchModels(settings);
+      setModels(modelList);
     } catch (error) {
       console.warn("Failed to load models:", error);
     } finally {
@@ -257,6 +247,13 @@ export function App() {
     setSettingsSaveMessage(null);
 
     try {
+      // 保存 API Key 到 localStorage
+      if (apiKey) {
+        localStorage.setItem('apiKey', apiKey);
+      } else {
+        localStorage.removeItem('apiKey');
+      }
+
       const response = await fetch(`${apiBaseUrl}/api/settings`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -289,227 +286,237 @@ export function App() {
     }
   }
 
-  async function saveSkill(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    setIsSavingSkill(true);
-    setSkillFormError("");
-
-    try {
-      const response = await fetch(
-        editingSkillId
-          ? `${apiBaseUrl}/api/skills/${encodeURIComponent(editingSkillId)}`
-          : `${apiBaseUrl}/api/skills`,
-        {
-          method: editingSkillId ? "PATCH" : "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(
-            editingSkillId
-              ? {
-                  name: skillDraft.name,
-                  category: skillDraft.category,
-                  summary: skillDraft.summary,
-                  instructions: skillDraft.instructions,
-                  enabled_by_default: skillDraft.enabled_by_default
-                }
-              : {
-                  id: skillDraft.id || undefined,
-                  name: skillDraft.name,
-                  category: skillDraft.category,
-                  summary: skillDraft.summary,
-                  instructions: skillDraft.instructions,
-                  enabled_by_default: skillDraft.enabled_by_default
-                }
-          )
-        }
-      );
-
-      if (!response.ok) {
-        throw new Error(await response.text());
-      }
-
-      const savedSkill = (await response.json()) as SkillInfo;
-      setSkills((current) => {
-        const exists = current.some((skill) => skill.id === savedSkill.id);
-        if (exists) {
-          return current.map((skill) => (skill.id === savedSkill.id ? savedSkill : skill));
-        }
-        return [...current, savedSkill];
-      });
-      if (savedSkill.enabled_by_default) {
-        setEnabledSkillIds((current) =>
-          current.includes(savedSkill.id) ? current : [...current, savedSkill.id]
-        );
-      }
-      resetSkillForm();
-    } catch (error) {
-      setSkillFormError(error instanceof Error ? error.message : "保存 Skill 失败");
-    } finally {
-      setIsSavingSkill(false);
-    }
-  }
-
-  async function searchRemoteSkills(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
+  async function searchRemoteSkills() {
+    if (!remoteQuery.trim()) return;
     setIsSearchingRemoteSkills(true);
     setRemoteSkillError("");
 
     try {
-      const response = await fetch(
-        `${apiBaseUrl}/api/skills/remote/search?query=${encodeURIComponent(remoteQuery)}`
-      );
+      const response = await fetch(`${apiBaseUrl}/api/skills/search`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ query: remoteQuery })
+      });
+
       if (!response.ok) {
-        throw new Error(await response.text());
+        throw new Error("搜索失败");
       }
-      const results = (await response.json()) as RemoteSkillInfo[];
-      setRemoteResults(results);
-      if (!results.length) {
-        setRemoteSkillError("没有找到远程 Skills。可配置 SKILL_INDEX_URLS，或直接粘贴 raw URL 导入。");
-      }
+
+      const data = (await response.json()) as RemoteSkillInfo[];
+      setRemoteResults(data);
     } catch (error) {
-      setRemoteSkillError(error instanceof Error ? error.message : "远程检索失败");
+      setRemoteSkillError(error instanceof Error ? error.message : "搜索失败");
     } finally {
       setIsSearchingRemoteSkills(false);
     }
   }
 
-  async function installRemoteSkill(remoteSkill: RemoteSkillInfo) {
-    setInstallingRemoteSkillId(remoteSkill.id);
-    setRemoteSkillError("");
+  async function installRemoteSkill(skill: RemoteSkillInfo) {
+    setInstallingRemoteSkillId(skill.id);
 
     try {
-      const response = await fetch(`${apiBaseUrl}/api/skills`, {
+      const response = await fetch(`${apiBaseUrl}/api/skills/import`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          id: remoteSkill.id,
-          name: remoteSkill.name,
-          category: remoteSkill.category,
-          summary: remoteSkill.summary,
-          instructions: remoteSkill.instructions,
-          enabled_by_default: remoteSkill.enabled_by_default
-        })
+        body: JSON.stringify({ url: skill.source_url })
       });
-      if (!response.ok) {
-        throw new Error(await response.text());
-      }
-      const savedSkill = (await response.json()) as SkillInfo;
-      setSkills((current) => [...current, savedSkill]);
-      if (savedSkill.enabled_by_default) {
-        setEnabledSkillIds((current) => [...current, savedSkill.id]);
-      }
-    } catch (error) {
-      setRemoteSkillError(error instanceof Error ? error.message : "安装远程 Skill 失败");
-    } finally {
-      setInstallingRemoteSkillId("");
-    }
-  }
 
-  async function importRemoteSkill(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const url = remoteImportUrl.trim();
-    if (!url) return;
-
-    setInstallingRemoteSkillId("url");
-    setRemoteSkillError("");
-    try {
-      const response = await fetch(`${apiBaseUrl}/api/skills/remote/import`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url })
-      });
       if (!response.ok) {
-        throw new Error(await response.text());
+        throw new Error("安装失败");
       }
-      const savedSkill = (await response.json()) as SkillInfo;
-      setSkills((current) => [...current, savedSkill]);
-      setRemoteImportUrl("");
+
+      await loadMetadata();
       closeAddSkillModal();
     } catch (error) {
-      setRemoteSkillError(error instanceof Error ? error.message : "导入远程 Skill 失败");
+      setRemoteSkillError(error instanceof Error ? error.message : "安装失败");
     } finally {
       setInstallingRemoteSkillId("");
     }
   }
 
-  async function removeSkill(skill: SkillInfo) {
-    if (skill.is_builtin) return;
-    const confirmed = window.confirm(`删除 Skill「${skill.name}」？`);
-    if (!confirmed) return;
-
-    setSkillFormError("");
-    const response = await fetch(`${apiBaseUrl}/api/skills/${encodeURIComponent(skill.id)}`, {
-      method: "DELETE"
-    });
-    if (!response.ok) {
-      setSkillFormError(await response.text());
+  async function importSkillFromUrl() {
+    if (!remoteImportUrl.trim()) {
+      setRemoteSkillError("请输入 URL");
       return;
     }
-    setSkills((current) => current.filter((currentSkill) => currentSkill.id !== skill.id));
-    setEnabledSkillIds((current) => current.filter((skillId) => skillId !== skill.id));
-    if (editingSkillId === skill.id) {
-      resetSkillForm();
+
+    try {
+      const response = await fetch(`${apiBaseUrl}/api/skills/import`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: remoteImportUrl })
+      });
+
+      if (!response.ok) {
+        throw new Error("导入失败");
+      }
+
+      await loadMetadata();
+      closeAddSkillModal();
+    } catch (error) {
+      setRemoteSkillError(error instanceof Error ? error.message : "导入失败");
     }
   }
 
-  async function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
+  async function saveSkill() {
+    if (!skillDraft.name.trim()) {
+      setSkillFormError("请输入名称");
+      return;
+    }
+
+    setIsSavingSkill(true);
+
+    try {
+      const url = editingSkillId
+        ? `${apiBaseUrl}/api/skills/${editingSkillId}`
+        : `${apiBaseUrl}/api/skills`;
+      const method = editingSkillId ? "PUT" : "POST";
+
+      const response = await fetch(url, {
+        method,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: skillDraft.name,
+          category: skillDraft.category,
+          summary: skillDraft.summary,
+          instructions: skillDraft.instructions,
+          enabled_by_default: skillDraft.enabled_by_default
+        })
+      });
+
+      if (!response.ok) {
+        throw new Error("保存失败");
+      }
+
+      await loadMetadata();
+      resetSkillForm();
+    } catch (error) {
+      setSkillFormError(error instanceof Error ? error.message : "保存失败");
+    } finally {
+      setIsSavingSkill(false);
+    }
+  }
+
+  async function deleteSkill(skillId: string) {
+    try {
+      const response = await fetch(`${apiBaseUrl}/api/skills/${skillId}`, {
+        method: "DELETE"
+      });
+
+      if (!response.ok) {
+        throw new Error("删除失败");
+      }
+
+      await loadMetadata();
+    } catch (error) {
+      console.error("Failed to delete skill:", error);
+    }
+  }
+
+  async function submit() {
     const content = input.trim();
     if (!content) return;
+    if (isLoading) return;
+
+    // 检查 API Key
+    if (!apiKey) {
+      setMessages((current) => [
+        ...current,
+        { id: crypto.randomUUID(), role: "user", content },
+        { id: crypto.randomUUID(), role: "assistant", content: "⚠️ 请先在设置中配置 API Key 才能发送消息。" }
+      ]);
+      setInput("");
+      return;
+    }
 
     setInput("");
+    const userMessageId = crypto.randomUUID();
+    const assistantMessageId = crypto.randomUUID();
+    
     setMessages((current) => [
       ...current,
-      { id: crypto.randomUUID(), role: "user", content }
+      { id: userMessageId, role: "user", content }
     ]);
     setIsLoading(true);
 
+    // 先添加一个空的 assistant 消息用于流式更新
+    setMessages((current) => [
+      ...current,
+      { id: assistantMessageId, role: "assistant", content: "" }
+    ]);
+
     try {
-      const response = await fetch(`${apiBaseUrl}/api/chat`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          session_id: sessionId,
-          message: content,
-          enabled_skill_ids: enabledSkillIds
-        })
-      });
+      const settings: AISettings = {
+        provider: apiProvider,
+        apiKey,
+        apiBase: localApiBase,
+        model: localModel,
+        azureApiVersion: azureApiVersion,
+      };
 
-      if (!response.ok) {
-        throw new Error(`HTTP ${response.status}`);
-      }
+      const chatHistory: ChatMessage[] = messages.slice(-10).map((msg) => ({
+        role: msg.role === "user" ? "user" : "assistant",
+        content: msg.content,
+      }));
 
-      const data = (await response.json()) as ChatResponse;
-      
-      // 如果后端返回了错误信息
-      if (data.error) {
-        setMessages((current) => [
-          ...current,
-          {
-            id: crypto.randomUUID(),
-            role: "assistant",
-            content: `❌ API 错误：\n\n${data.error}\n\n请检查 API Key 配置或充值账户。`
-          }
-        ]);
-      } else {
-        setMessages((current) => [
-          ...current,
-          {
-            id: crypto.randomUUID(),
-            role: "assistant",
-            content: data.answer,
-            toolEvents: data.tool_events
-          }
-        ]);
+      const toolEvents: ToolEvent[] = [];
+
+      const result = await callAgentStream(
+        content,
+        settings,
+        enabledSkills,
+        tools,
+        chatHistory,
+        {
+          onToken: (token) => {
+            setMessages((current) =>
+              current.map((msg) =>
+                msg.id === assistantMessageId
+                  ? { ...msg, content: msg.content + token }
+                  : msg
+              )
+            );
+          },
+          onToolEvent: (event) => {
+            toolEvents.push({
+              name: event.name,
+              input: event.input,
+              output: event.output,
+            });
+            setMessages((current) =>
+              current.map((msg) =>
+                msg.id === assistantMessageId
+                  ? { ...msg, toolEvents: [...toolEvents] }
+                  : msg
+              )
+            );
+          },
+        }
+      );
+
+      if (result.error) {
+        setMessages((current) =>
+          current.map((msg) =>
+            msg.id === assistantMessageId
+              ? {
+                  ...msg,
+                  content: `❌ API 错误：\n\n${result.error}\n\n请检查 API Key 配置或充值账户。`
+                }
+              : msg
+          )
+        );
       }
     } catch (error) {
-      setMessages((current) => [
-        ...current,
-        {
-          id: crypto.randomUUID(),
-          role: "assistant",
-          content: `请求失败：${error instanceof Error ? error.message : "未知错误"}`
-        }
-      ]);
+      setMessages((current) =>
+        current.map((msg) =>
+          msg.id === assistantMessageId
+            ? {
+                ...msg,
+                content: `请求失败：${error instanceof Error ? error.message : "未知错误"}`
+              }
+            : msg
+        )
+      );
     } finally {
       setIsLoading(false);
     }
@@ -548,481 +555,591 @@ export function App() {
               <strong>Skills</strong>
               <small>{enabledSkills.length} enabled</small>
             </div>
-            <BookOpen size={16} />
           </div>
-
-          {metadataError ? <div className="notice">{metadataError}</div> : null}
 
           <div className="skill-add-btn">
             <button type="button" onClick={() => setShowAddSkillModal(true)}>
-              <Plus size={14} />
+              <Plus size={12} />
               添加 Skill
             </button>
           </div>
+
           <div className="skill-list">
-            {skills.map((skill) => {
-              const enabled = enabledSkillIds.includes(skill.id);
-              return (
-                <div
-                  className={`skill-row ${enabled ? "on" : ""}`}
-                  key={skill.id}
-                >
-                  <button
-                    className="skill-toggle"
-                    type="button"
-                    onClick={() => toggleSkill(skill.id)}
-                  >
-                    <span className="toggle-icon" aria-hidden="true">
-                      {enabled ? <Check size={14} /> : <Circle size={14} />}
+            {skills.map((skill) => (
+              <div
+                key={skill.id}
+                className={`skill-row ${enabledSkillIds.includes(skill.id) ? "on" : ""}`}
+                onClick={() => toggleSkill(skill.id)}
+              >
+                <button className="skill-toggle" type="button">
+                  <span className="toggle-icon">
+                    {enabledSkillIds.includes(skill.id) ? <Check size={14} /> : <Circle size={14} />}
+                  </span>
+                  <span className="skill-copy">
+                    <span>
+                      <strong>{skill.name}</strong>
+                      {skill.is_builtin && <em>builtin</em>}
                     </span>
-                    <span className="skill-copy">
-                      <span>
-                        <strong>{skill.name}</strong>
-                        <em>{skill.category}</em>
-                        {skill.is_builtin ? <em>built-in</em> : null}
-                      </span>
-                      <small>{skill.summary}</small>
-                    </span>
+                    <small>{skill.summary}</small>
+                  </span>
+                </button>
+                <div className="skill-actions">
+                  <button className="iconbtn" type="button" onClick={(e) => {
+                    e.stopPropagation();
+                    editSkill(skill);
+                  }}>
+                    <Pencil size={12} />
                   </button>
-                  {!skill.is_builtin ? (
-                    <span className="skill-actions">
-                      <button type="button" onClick={() => editSkill(skill)} aria-label="编辑 Skill">
-                        <Pencil size={13} />
-                      </button>
-                      <button type="button" onClick={() => removeSkill(skill)} aria-label="删除 Skill">
-                        <Trash2 size={13} />
-                      </button>
-                    </span>
-                  ) : null}
-                </div>
-              );
-            })}
-          </div>
-
-          {showAddSkillModal ? (
-            <div className="modal-overlay" onClick={closeAddSkillModal}>
-              <div className="modal-content" onClick={(e) => e.stopPropagation()}>
-                <div className="modal-header">
-                  <div className="modal-title">
-                    <BookOpen size={18} />
-                    <strong>添加 Skill</strong>
-                  </div>
-                  <button type="button" onClick={closeAddSkillModal} className="modal-close">
-                    <X size={16} />
-                  </button>
-                </div>
-
-                <div className="modal-tabs">
-                  <button
-                    type="button"
-                    className={`tab-btn ${addSkillTab === "search" ? "active" : ""}`}
-                    onClick={() => {
-                      setAddSkillTab("search");
-                      setRemoteSkillError("");
-                    }}
-                  >
-                    <Search size={14} />
-                    <span>搜索 SkillHub</span>
-                  </button>
-                  <button
-                    type="button"
-                    className={`tab-btn ${addSkillTab === "import" ? "active" : ""}`}
-                    onClick={() => {
-                      setAddSkillTab("import");
-                      setRemoteSkillError("");
-                    }}
-                  >
-                    <Upload size={14} />
-                    <span>导入自定义 URL</span>
-                  </button>
-                </div>
-
-                {addSkillTab === "search" ? (
-                  <div className="modal-body">
-                    <form className="modal-search" onSubmit={searchRemoteSkills}>
-                      <input
-                        value={remoteQuery}
-                        onChange={(event) => setRemoteQuery(event.target.value)}
-                        placeholder="搜索远程 Skills..."
-                        autoFocus
-                      />
-                      <button type="submit" disabled={isSearchingRemoteSkills}>
-                        {isSearchingRemoteSkills ? <Loader2 size={14} /> : <Search size={14} />}
-                      </button>
-                    </form>
-                    {remoteSkillError ? (
-                      <div className="notice compact">{remoteSkillError}</div>
-                    ) : null}
-                    {remoteResults.length ? (
-                      <div className="modal-results">
-                        {remoteResults.map((remoteSkill) => (
-                          <article className="modal-skill-row" key={remoteSkill.id}>
-                            <div>
-                              <strong>{remoteSkill.name}</strong>
-                              <em>{remoteSkill.category}</em>
-                              <small>{remoteSkill.summary}</small>
-                            </div>
-                            <button
-                              type="button"
-                              onClick={() => installRemoteSkill(remoteSkill)}
-                              disabled={installingRemoteSkillId === remoteSkill.id}
-                            >
-                              {installingRemoteSkillId === remoteSkill.id ? (
-                                <Loader2 size={13} />
-                              ) : (
-                                <Download size={13} />
-                              )}
-                            </button>
-                          </article>
-                        ))}
-                      </div>
-                    ) : isSearchingRemoteSkills ? (
-                      <div className="modal-loading">
-                        <Loader2 size={18} />
-                        <span>搜索中...</span>
-                      </div>
-                    ) : (
-                      <div className="modal-empty">
-                        <Globe2 size={32} />
-                        <p>输入关键词搜索 SkillHub</p>
-                        <small>可配置 SKILL_INDEX_URLS 来扩展搜索源</small>
-                      </div>
-                    )}
-                  </div>
-                ) : (
-                  <div className="modal-body">
-                    <form className="modal-import" onSubmit={importRemoteSkill}>
-                      <input
-                        value={remoteImportUrl}
-                        onChange={(event) => setRemoteImportUrl(event.target.value)}
-                        placeholder="粘贴 skill.json 或 SKILL.md raw URL"
-                        autoFocus
-                      />
-                      <button type="submit" disabled={installingRemoteSkillId === "url"}>
-                        {installingRemoteSkillId === "url" ? (
-                          <Loader2 size={14} />
-                        ) : (
-                          <Download size={14} />
-                        )}
-                      </button>
-                    </form>
-                    {remoteSkillError ? (
-                      <div className="notice compact">{remoteSkillError}</div>
-                    ) : null}
-                    <div className="modal-hint">
-                      <p>支持导入格式：</p>
-                      <ul>
-                        <li>JSON 格式的 skill 定义文件</li>
-                        <li>SKILL.md 格式的 Markdown 文件</li>
-                      </ul>
-                    </div>
-                  </div>
-                )}
-              </div>
-            </div>
-          ) : null}
-
-          {showSettingsModal ? (
-            <div className="modal-overlay" onClick={() => setShowSettingsModal(false)}>
-              <div className="modal-content settings-modal" onClick={(e) => e.stopPropagation()}>
-                <div className="modal-header">
-                  <div className="modal-title">
-                    <Settings size={18} />
-                    <strong>设置</strong>
-                  </div>
-                  <button type="button" onClick={() => setShowSettingsModal(false)} className="modal-close">
-                    <X size={16} />
-                  </button>
-                </div>
-
-                <div className="modal-body settings-body">
-                  <div className="settings-section">
-                    <h3>API 提供商</h3>
-                    <div className="provider-selector">
-                      <button
-                        type="button"
-                        className={`provider-btn ${apiProvider === "openai" ? "active" : ""}`}
-                        onClick={() => setApiProvider("openai")}
-                      >
-                        <Bot size={16} />
-                        <span>OpenAI</span>
-                      </button>
-                      <button
-                        type="button"
-                        className={`provider-btn ${apiProvider === "azure" ? "active" : ""}`}
-                        onClick={() => setApiProvider("azure")}
-                      >
-                        <Globe2 size={16} />
-                        <span>Azure</span>
-                      </button>
-                      <button
-                        type="button"
-                        className={`provider-btn ${apiProvider === "anthropic" ? "active" : ""}`}
-                        onClick={() => setApiProvider("anthropic")}
-                      >
-                        <Hammer size={16} />
-                        <span>Anthropic</span>
-                      </button>
-                      <button
-                        type="button"
-                        className={`provider-btn ${apiProvider === "custom" ? "active" : ""}`}
-                        onClick={() => setApiProvider("custom")}
-                      >
-                        <Wrench size={16} />
-                        <span>自定义</span>
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="settings-section">
-                    <h3>API Key</h3>
-                    <div className="settings-form">
-                      <div className="settings-row">
-                        <label>API Key</label>
-                        <input
-                          type="password"
-                          value={apiKey}
-                          onChange={(e) => setApiKey(e.target.value)}
-                          placeholder="sk-..."
-                        />
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="settings-section">
-                    <h3>连接配置</h3>
-                    <div className="settings-form">
-                      {apiProvider === "azure" && (
-                        <div className="settings-row">
-                          <label>API 版本</label>
-                          <input
-                            type="text"
-                            value={azureApiVersion}
-                            onChange={(e) => setAzureApiVersion(e.target.value)}
-                            placeholder="2024-02-15-preview"
-                          />
-                        </div>
-                      )}
-                      {(apiProvider === "openai" || apiProvider === "custom") && (
-                        <div className="settings-row">
-                          <label>API Base URL</label>
-                          <input
-                            type="text"
-                            value={localApiBase}
-                            onChange={(e) => setLocalApiBase(e.target.value)}
-                            placeholder={apiProvider === "openai" ? "留空使用默认" : "https://api.example.com"}
-                          />
-                        </div>
-                      )}
-                    </div>
-                  </div>
-
-                  <div className="settings-section">
-                    <div className="section-header">
-                      <h3>模型选择</h3>
-                      <button
-                        type="button"
-                        className="add-key-btn"
-                        onClick={loadModels}
-                        disabled={isLoadingModels || !apiKey}
-                      >
-                        {isLoadingModels ? <Loader2 size={12} /> : <Search size={12} />}
-                        拉取模型
-                      </button>
-                    </div>
-                    <div className="settings-form">
-                      <div className="settings-row">
-                        {models.length > 0 ? (
-                          <div className="model-select-wrapper">
-                            <select
-                              value={localModel}
-                              onChange={(e) => setLocalModel(e.target.value)}
-                            >
-                              <option value="">请选择模型</option>
-                              {models.map((model) => (
-                                <option key={model} value={model}>
-                                  {model}
-                                </option>
-                              ))}
-                            </select>
-                          </div>
-                        ) : (
-                          <input
-                            type="text"
-                            value={localModel}
-                            onChange={(e) => setLocalModel(e.target.value)}
-                            placeholder={apiProvider === "anthropic" ? "claude-3-sonnet" : "gpt-4o"}
-                          />
-                        )}
-                      </div>
-                    </div>
-                    {models.length > 0 && (
-                      <div className="model-hint">
-                        <small>已从 API 拉取 {models.length} 个可用模型</small>
-                      </div>
-                    )}
-                  </div>
-
-                  <div className="settings-actions">
-                    <button className="save-settings" type="button" onClick={saveSettings} disabled={isSavingSettings}>
-                      {isSavingSettings ? <Loader2 size={14} /> : <Save size={14} />}
-                      {isSavingSettings ? "保存中..." : "保存配置"}
+                  {!skill.is_builtin && (
+                    <button className="iconbtn" type="button" onClick={(e) => {
+                      e.stopPropagation();
+                      deleteSkill(skill.id);
+                    }}>
+                      <Trash2 size={12} />
                     </button>
-                    {settingsSaveMessage && (
-                      <div className={`save-message ${settingsSaveMessage.type}`}>
-                        {settingsSaveMessage.type === "success" ? <Check size={14} /> : <X size={14} />}
-                        {settingsSaveMessage.text}
-                      </div>
-                    )}
-                  </div>
-
-                  <div className="settings-hint">
-                    <p>配置说明：</p>
-                    <ul>
-                      <li>API Key 是访问 AI 服务的凭证（不回显已保存的 Key）</li>
-                      <li>点击"拉取模型"可获取当前 API 可用的模型列表</li>
-                      <li>也可以直接输入模型名称</li>
-                    </ul>
-                  </div>
+                  )}
                 </div>
               </div>
-            </div>
-          ) : null}
-
-          <div className="sidebar-section">
-            <strong>Active Prompt Layer</strong>
-            <p>
-              {enabledSkills.length
-                ? enabledSkills.map((skill) => skill.name).join(" / ")
-                : "未启用 Skill，使用基础系统提示。"}
-            </p>
+            ))}
           </div>
+
+          {skills.length === 0 && (
+            <div className="notice">
+              暂无 Skills
+            </div>
+          )}
         </aside>
 
-        <main className="chat-panel" aria-label="聊天">
+        <section className="chat-panel">
           <div className="chat-head">
             <div>
               <h1>Agent Chat</h1>
-              <p>LangChain 多轮对话、Skills 管理与工具调用工作台</p>
+              <p>启用 {enabledSkills.length} 个 Skills，可用 {tools.length} 个工具</p>
             </div>
             <div className="metric-strip">
-              <span>
-                <MessageSquare size={14} />
-                {messages.length}
-              </span>
-              <span>
-                <Wrench size={14} />
-                {tools.length}
-              </span>
+              <span>{enabledSkills.length} skills</span>
+              <span>{tools.length} tools</span>
             </div>
           </div>
 
-          <div className="messages" aria-live="polite">
+          <div className="messages" aria-label="聊天消息">
             {messages.map((message) => (
-              <article className={`message ${message.role}`} key={message.id}>
-                <div className="avatar" aria-hidden="true">
-                  {message.role === "assistant" ? <Bot size={17} /> : <User size={17} />}
+              <div key={message.id} className={`message ${message.role}`}>
+                <div className="avatar">
+                  {message.role === "user" ? <User size={16} /> : <Bot size={16} />}
                 </div>
                 <div className="bubble">
-                  <p>{message.content}</p>
-                  {message.toolEvents?.length ? (
+                  {message.content ? (
+                    <p>
+                      {message.content}
+                      {isLoading && message.role === "assistant" && messages[messages.length - 1].id === message.id && (
+                        <span className="typing-cursor" />
+                      )}
+                    </p>
+                  ) : (
+                    <span className="pending">
+                      <Loader2 size={14} />
+                      思考中...
+                    </span>
+                  )}
+                  {message.toolEvents && message.toolEvents.length > 0 && (
                     <div className="tool-events">
-                      {message.toolEvents.map((toolEvent, index) => (
-                        <ToolEventCard key={`${toolEvent.name}-${index}`} toolEvent={toolEvent} />
+                      {message.toolEvents.map((event, idx) => (
+                        <details key={idx} className="tool-card">
+                          <summary>
+                            <Wrench size={14} className="tc-glyph" />
+                            <span className="tc-name">{event.name}</span>
+                            <span className="tc-args">{JSON.stringify(event.input)}</span>
+                            <span className="tc-meta">工具调用</span>
+                          </summary>
+                          <pre>{typeof event.output === "object" ? JSON.stringify(event.output, null, 2) : String(event.output)}</pre>
+                        </details>
                       ))}
                     </div>
-                  ) : null}
+                  )}
                 </div>
-              </article>
+              </div>
             ))}
-            {isLoading ? (
-              <article className="message assistant">
-                <div className="avatar" aria-hidden="true">
-                  <Bot size={17} />
-                </div>
-                <div className="bubble pending">
-                  <Loader2 size={15} />
-                  思考中
-                </div>
-              </article>
-            ) : null}
           </div>
-        </main>
+        </section>
 
-        <aside className="inspector" aria-label="工具">
+        <form onSubmit={(e) => { e.preventDefault(); submit(); }} className="composer" aria-label="发送消息">
+          <textarea
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.ctrlKey && !e.metaKey) {
+                e.preventDefault();
+                submit();
+              }
+            }}
+            placeholder="输入消息..."
+            disabled={isLoading}
+            autoFocus
+            rows={2}
+          />
+          <button type="submit" disabled={!canSend}>
+            <Send size={18} />
+          </button>
+        </form>
+
+        <aside className="inspector" aria-label="工具目录">
           <div className="panel-head">
             <div>
               <strong>Tools</strong>
-              <small>{tools.length} registered</small>
+              <small>{tools.length} available</small>
             </div>
-            <Hammer size={16} />
+            <button
+              className="iconbtn"
+              type="button"
+              title="添加工具"
+              onClick={() => {
+                setEditingTool(null);
+                setToolEditorCode(`// 工具名称: my_tool
+// 描述: 这是一个自定义工具
+
+function my_tool(args) {
+  // 在这里编写工具逻辑
+  const input = args.input;
+  return "结果: " + input;
+}`);
+                setShowToolEditorModal(true);
+              }}
+            >
+              <Plus size={14} />
+            </button>
           </div>
 
           <div className="tool-catalog">
-            {tools.map((tool) => (
-              <section className="tool-row" key={tool.name}>
-                <div>
+            {tools.map((tool, idx) => (
+              <div key={`tool-${idx}-${tool.name}`} className="tool-row">
+                <div className="tool-icon">
+                  <Wrench size={12} />
+                </div>
+                <div className="tool-info">
                   <strong>{tool.name}</strong>
                   <small>{tool.description}</small>
                 </div>
-                <code>{schemaSummary(tool.args_schema)}</code>
-              </section>
+                <div className="tool-actions">
+                  <button
+                    type="button"
+                    title="编辑工具"
+                    onClick={() => {
+                      setEditingTool(tool);
+                      setToolEditorCode(`// 工具名称: ${tool.name}
+// 描述: ${tool.description}
+
+function ${tool.name}(args) {
+  // 工具参数: ${JSON.stringify(tool.args_schema, null, 2)}
+  // 在这里编写工具逻辑
+  return "结果";
+}`);
+                      setShowToolEditorModal(true);
+                    }}
+                  >
+                    <Pencil size={12} />
+                  </button>
+                </div>
+              </div>
             ))}
           </div>
 
-          <div className="sidebar-section">
-            <strong>Recent Calls</strong>
-            {recentToolEvents.length ? (
-              <div className="recent-calls">
-                {recentToolEvents.map((event, index) => (
-                  <span key={`${event.name}-${index}`}>
-                    <Hammer size={12} />
-                    {event.name}
-                  </span>
+          {recentToolEvents.length > 0 && (
+            <div>
+              <div className="panel-head">
+                <div>
+                  <strong>Recent Calls</strong>
+                  <small>{recentToolEvents.length} events</small>
+                </div>
+              </div>
+              <div className="tool-catalog">
+                {recentToolEvents.map((event, idx) => (
+                  <div key={`recent-event-${idx}`} className="tool-row">
+                    <code>{event.name}</code>
+                    <small>{typeof event.input === "object" ? JSON.stringify(event.input) : String(event.input)}</small>
+                  </div>
                 ))}
               </div>
-            ) : (
-              <p>还没有工具调用。试试让 Agent 计算、查时间或统计文本。</p>
+            </div>
+          )}
+        </aside>
+      </section>
+
+      {showAddSkillModal && (
+        <div className="modal-overlay" onClick={closeAddSkillModal}>
+          <div className="modal-content" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <div className="modal-title">
+                <Plus size={16} />
+                添加 Skill
+              </div>
+              <button className="modal-close" onClick={closeAddSkillModal}>
+                <X size={16} />
+              </button>
+            </div>
+
+            <div className="modal-tabs">
+              <button
+                className={`tab-btn ${addSkillTab === "search" ? "active" : ""}`}
+                onClick={() => setAddSkillTab("search")}
+              >
+                <Search size={14} />
+                搜索 SkillHub
+              </button>
+              <button
+                className={`tab-btn ${addSkillTab === "import" ? "active" : ""}`}
+                onClick={() => setAddSkillTab("import")}
+              >
+                <Download size={14} />
+                导入 URL
+              </button>
+            </div>
+
+            {addSkillTab === "search" && (
+              <div className="modal-body">
+                <div className="modal-search">
+                  <input
+                    type="text"
+                    value={remoteQuery}
+                    onChange={(e) => setRemoteQuery(e.target.value)}
+                    placeholder="搜索 skills..."
+                    onKeyDown={(e) => e.key === "Enter" && searchRemoteSkills()}
+                  />
+                  <button type="button" onClick={searchRemoteSkills} disabled={isSearchingRemoteSkills}>
+                    {isSearchingRemoteSkills ? <Loader2 size={14} /> : <Search size={14} />}
+                  </button>
+                </div>
+
+                {remoteSkillError && <div className="notice compact">{remoteSkillError}</div>}
+
+                {remoteResults.length > 0 ? (
+                  <div className="modal-results">
+                    {remoteResults.map((skill) => (
+                      <div key={skill.id} className="modal-skill-row">
+                        <div>
+                          <strong>{skill.name}<em>{skill.category}</em></strong>
+                          <small>{skill.summary}</small>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => installRemoteSkill(skill)}
+                          disabled={installingRemoteSkillId === skill.id}
+                        >
+                          {installingRemoteSkillId === skill.id ? (
+                            <Loader2 size={14} />
+                          ) : (
+                            <Download size={14} />
+                          )}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                ) : remoteQuery ? (
+                  <div className="modal-empty">
+                    <Search size={32} />
+                    <p>未找到匹配的 skills</p>
+                    <small>尝试其他关键词</small>
+                  </div>
+                ) : (
+                  <div className="modal-empty">
+                    <Globe2 size={32} />
+                    <p>搜索 SkillHub</p>
+                    <small>输入关键词查找可用的 Skills</small>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {addSkillTab === "import" && (
+              <div className="modal-body">
+                <div className="modal-import">
+                  <input
+                    type="text"
+                    value={remoteImportUrl}
+                    onChange={(e) => setRemoteImportUrl(e.target.value)}
+                    placeholder="输入 Skill URL..."
+                  />
+                  <button type="button" onClick={importSkillFromUrl}>
+                    <Upload size={14} />
+                  </button>
+                </div>
+                {remoteSkillError && <div className="notice compact">{remoteSkillError}</div>}
+                <div className="modal-hint">
+                  <p>导入说明：</p>
+                  <ul>
+                    <li>支持导入 JSON 格式的 Skill 定义文件</li>
+                    <li>URL 必须是公开可访问的</li>
+                  </ul>
+                </div>
+              </div>
             )}
           </div>
-        </aside>
+        </div>
+      )}
 
-        <form className="composer" onSubmit={submit}>
-          <textarea
-            value={input}
-            onChange={(event) => setInput(event.target.value)}
-            placeholder="输入消息，例如：帮我计算 12 * (3 + 4)，并告诉我上海现在几点"
-            rows={3}
-          />
-          <button type="submit" disabled={!canSend} aria-label="发送" title="发送">
-            {isLoading ? <Loader2 size={18} /> : <Send size={18} />}
-          </button>
-        </form>
-      </section>
+      {showSettingsModal && (
+        <div className="modal-overlay">
+          <div className="modal-content settings-modal">
+            <div className="modal-header">
+              <div className="modal-title">
+                <Settings size={16} />
+                设置
+              </div>
+              <button className="modal-close" onClick={() => setShowSettingsModal(false)}>
+                <X size={16} />
+              </button>
+            </div>
+
+            <div className="modal-body settings-body">
+              <div className="settings-section">
+                <h3>API 提供商</h3>
+                <div className="provider-selector">
+                  {([
+                    { value: "openai", label: "OpenAI" },
+                    { value: "azure", label: "Azure" },
+                    { value: "anthropic", label: "Anthropic" },
+                    { value: "custom", label: "自定义" },
+                  ] as const).map((provider) => (
+                    <button
+                      key={provider.value}
+                      className={`provider-btn ${apiProvider === provider.value ? "active" : ""}`}
+                      onClick={() => setApiProvider(provider.value)}
+                    >
+                      {provider.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="settings-section">
+                <h3>API Key</h3>
+                <div className="settings-form">
+                  <div className="settings-row">
+                    <label>API Key</label>
+                    <input
+                      type="password"
+                      value={apiKey}
+                      onChange={(e) => setApiKey(e.target.value)}
+                      placeholder="sk-..."
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div className="settings-section">
+                <h3>连接配置</h3>
+                <div className="settings-form">
+                  {apiProvider === "azure" && (
+                    <div className="settings-row">
+                      <label>API 版本</label>
+                      <input
+                        type="text"
+                        value={azureApiVersion}
+                        onChange={(e) => setAzureApiVersion(e.target.value)}
+                        placeholder="2024-02-15-preview"
+                      />
+                    </div>
+                  )}
+                  {(apiProvider === "openai" || apiProvider === "custom") && (
+                    <div className="settings-row">
+                      <label>API Base URL</label>
+                      <input
+                        type="text"
+                        value={localApiBase}
+                        onChange={(e) => setLocalApiBase(e.target.value)}
+                        placeholder={apiProvider === "openai" ? "留空使用默认" : "https://api.example.com"}
+                      />
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <div className="settings-section">
+                <div className="section-header">
+                  <h3>模型选择</h3>
+                  <button
+                    type="button"
+                    className="add-key-btn"
+                    onClick={loadModels}
+                    disabled={isLoadingModels || !apiKey}
+                  >
+                    {isLoadingModels ? <Loader2 size={12} /> : <Search size={12} />}
+                    拉取模型
+                  </button>
+                </div>
+                <div className="settings-form">
+                  <div className="settings-row">
+                    {models.length > 0 ? (
+                      <div className="model-select-wrapper">
+                        <select
+                          value={localModel}
+                          onChange={(e) => setLocalModel(e.target.value)}
+                        >
+                          <option value="">请选择模型</option>
+                          {models.map((model) => (
+                            <option key={model} value={model}>
+                              {model}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    ) : (
+                      <input
+                        type="text"
+                        value={localModel}
+                        onChange={(e) => setLocalModel(e.target.value)}
+                        placeholder={apiProvider === "anthropic" ? "claude-3-sonnet" : "gpt-4o"}
+                      />
+                    )}
+                  </div>
+                </div>
+                {models.length > 0 && (
+                  <div className="model-hint">
+                    <small>已从 API 拉取 {models.length} 个可用模型</small>
+                  </div>
+                )}
+              </div>
+
+              <div className="settings-actions">
+                <button className="save-settings" type="button" onClick={saveSettings} disabled={isSavingSettings}>
+                  {isSavingSettings ? <Loader2 size={14} /> : <Save size={14} />}
+                  {isSavingSettings ? "保存中..." : "保存配置"}
+                </button>
+                {settingsSaveMessage && (
+                  <div className={`save-message ${settingsSaveMessage.type}`}>
+                    {settingsSaveMessage.type === "success" ? <Check size={14} /> : <X size={14} />}
+                    {settingsSaveMessage.text}
+                  </div>
+                )}
+              </div>
+
+              <div className="settings-hint">
+                <p>配置说明：</p>
+                <ul>
+                  <li>API Key 是访问 AI 服务的凭证（不回显已保存的 Key）</li>
+                  <li>点击"拉取模型"可获取当前 API 可用的模型列表</li>
+                  <li>也可以直接输入模型名称</li>
+                </ul>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {editingSkillId !== null && (
+        <div className="modal-overlay" onClick={resetSkillForm}>
+          <div className="modal-content" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <div className="modal-title">
+                <Pencil size={16} />
+                {editingSkillId ? "编辑 Skill" : "新建 Skill"}
+              </div>
+              <button className="modal-close" onClick={resetSkillForm}>
+                <X size={16} />
+              </button>
+            </div>
+            <div className="modal-body">
+              {skillFormError && <div className="notice compact">{skillFormError}</div>}
+              <div className="settings-form">
+                <div className="settings-row">
+                  <label>名称</label>
+                  <input
+                    type="text"
+                    value={skillDraft.name}
+                    onChange={(e) => updateSkillDraft("name", e.target.value)}
+                    placeholder="Skill 名称"
+                  />
+                </div>
+                <div className="settings-row">
+                  <label>分类</label>
+                  <select value={skillDraft.category} onChange={(e) => updateSkillDraft("category", e.target.value)}>
+                    <option value="custom">自定义</option>
+                    <option value="productivity">效率</option>
+                    <option value="knowledge">知识</option>
+                    <option value="entertainment">娱乐</option>
+                  </select>
+                </div>
+                <div className="settings-row">
+                  <label>摘要</label>
+                  <input
+                    type="text"
+                    value={skillDraft.summary}
+                    onChange={(e) => updateSkillDraft("summary", e.target.value)}
+                    placeholder="简短描述"
+                  />
+                </div>
+                <div className="settings-row">
+                  <label>指令</label>
+                  <textarea
+                    value={skillDraft.instructions}
+                    onChange={(e) => updateSkillDraft("instructions", e.target.value)}
+                    placeholder="详细指令..."
+                    rows={4}
+                    style={{ minHeight: "100px" }}
+                  />
+                </div>
+                <div className="settings-row">
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={skillDraft.enabled_by_default}
+                      onChange={(e) => updateSkillDraft("enabled_by_default", e.target.checked)}
+                      id="enabled_by_default"
+                    />
+                    默认启用
+                  </label>
+                </div>
+              </div>
+              <div className="settings-actions">
+                <button className="save-settings" type="button" onClick={saveSkill} disabled={isSavingSkill}>
+                  {isSavingSkill ? <Loader2 size={14} /> : <Save size={14} />}
+                  {isSavingSkill ? "保存中..." : "保存"}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showToolEditorModal && (
+        <div className="modal-overlay">
+          <div className="modal-content tool-editor-modal">
+            <div className="modal-header">
+              <div className="modal-title">
+                <Wrench size={16} />
+                {editingTool ? `编辑工具: ${editingTool.name}` : "添加工具"}
+              </div>
+              <button className="modal-close" onClick={() => setShowToolEditorModal(false)}>
+                <X size={16} />
+              </button>
+            </div>
+            <div className="tool-editor-body">
+              <div className="tool-editor-row">
+                <label>工具代码 (JavaScript)</label>
+                <CodeEditor
+                  value={toolEditorCode}
+                  onChange={setToolEditorCode}
+                  language="javascript"
+                  placeholder="// 在这里编写工具代码..."
+                />
+              </div>
+            </div>
+            <div className="tool-editor-actions">
+              <button type="button" onClick={() => setShowToolEditorModal(false)}>
+                取消
+              </button>
+              <button type="button" onClick={() => {
+                // TODO: 保存工具代码到文件
+                alert("工具保存功能开发中...\n\n代码:\n" + toolEditorCode);
+                setShowToolEditorModal(false);
+              }}>
+                <Save size={14} />
+                保存
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </main>
   );
-}
-
-function ToolEventCard({ toolEvent }: { toolEvent: ToolEvent }) {
-  return (
-    <details className="tool-card">
-      <summary>
-        <span className="tc-glyph">
-          <Hammer size={14} />
-        </span>
-        <span className="tc-name">{toolEvent.name}</span>
-        <span className="tc-args">{JSON.stringify(toolEvent.input ?? {})}</span>
-        <span className="tc-meta">ok</span>
-      </summary>
-      <pre>{JSON.stringify(toolEvent, null, 2)}</pre>
-    </details>
-  );
-}
-
-function schemaSummary(schema: Record<string, unknown>) {
-  const properties = schema.properties;
-  if (properties && typeof properties === "object") {
-    return Object.keys(properties).join(", ") || "no args";
-  }
-  return "schema";
 }
